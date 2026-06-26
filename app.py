@@ -39,6 +39,7 @@ from mock_generator import (
     make_logrhythm_event,
     make_tenable_event,
 )
+from writeback import run_writeback
 
 st.set_page_config(page_title="Unified Security Alert Aggregator", layout="wide")
 
@@ -58,6 +59,93 @@ TOOL_SHORT_NAMES = {
     "Darktrace": "DT",
     "Suricata": "SUR",
 }
+
+# Manual steps an analyst still needs to take in each tool's own console when
+# writeback ran in simulation mode (no credentials configured) or failed.
+# Wazuh/Suricata have no action - their writeback is always n/a. Arctic Wolf
+# is not one of our 6 ingested tools, but is included as a forward-looking
+# special case: if an incident's source_tools ever contains "ArcticWolf",
+# this still surfaces the right manual instruction.
+MANUAL_CLOSE_INSTRUCTIONS = {
+    "CrowdStrike": {
+        "action": "Close detection in Falcon console",
+        "steps": "Falcon Console → Incidents → find by asset/time → set Status to Closed",
+        "url": "https://falcon.crowdstrike.com/incidents",
+    },
+    "LogRhythm": {
+        "action": "Update case to Completed",
+        "steps": "LogRhythm SIEM → Cases → find case → set Status to Completed",
+        "url": None,
+    },
+    "Darktrace": {
+        "action": "Acknowledge model breach in console",
+        "steps": "Darktrace console → Threat Visualizer → find breach → click Acknowledge",
+        "url": None,
+    },
+    "Tenable": {
+        "action": "Recast or accept finding",
+        "steps": "Tenable.io → Findings → find by asset/plugin → Accept Risk or create recast rule",
+        "url": "https://cloud.tenable.com",
+    },
+    "Wazuh": {
+        "action": None,  # immutable, nothing to do
+        "steps": None,
+        "url": None,
+    },
+    "Suricata": {
+        "action": None,  # passive sensor, nothing to do
+        "steps": None,
+        "url": None,
+    },
+    "Arctic Wolf": {
+        "action": "Email Arctic Wolf SOC to close ticket",
+        "steps": (
+            "Send email to your Arctic Wolf SOC contact with incident reference, "
+            "asset name, and resolution notes. They will close the ticket on their end."
+        ),
+        "url": None,
+    },
+}
+
+
+def render_writeback_results(writeback_results: list[dict], source_tools_csv: str = "") -> None:
+    """Show the per-tool writeback outcome panel, then a manual-actions-required
+    panel for anything that ran in simulation mode, failed, or has no API."""
+    st.markdown("**Writeback results:**")
+    for result in writeback_results:
+        if result["status"] == "live":
+            icon = "✅"
+        elif result["status"] == "simulated":
+            icon = "⚙️"
+        elif result["status"] == "n/a":
+            icon = "➖"
+        else:
+            icon = "❌"
+
+        st.markdown(
+            f"{icon} **{result['tool']}** "
+            f"({result['status'].upper()}) — {result['message']}"
+        )
+        if result["status"] == "simulated":
+            st.caption(f"API call: {result['api_call']}")
+
+    manual_items = []
+    for result in writeback_results:
+        tool = result["tool"]
+        instructions = MANUAL_CLOSE_INSTRUCTIONS.get(tool, {})
+        if result["status"] in ("simulated", "failed") and instructions.get("action"):
+            manual_items.append((tool, instructions))
+
+    # Arctic Wolf isn't one of our 6 ingested tools and never appears in
+    # writeback_results, but if it shows up in this incident's source_tools
+    # field, always remind the analyst it needs a manual SOC email regardless.
+    if "ArcticWolf" in source_tools_csv:
+        manual_items.append(("Arctic Wolf", MANUAL_CLOSE_INSTRUCTIONS["Arctic Wolf"]))
+
+    if manual_items:
+        st.markdown("**Manual actions required:**")
+        for tool, instructions in manual_items:
+            st.warning(f"⚠️ {tool} — {instructions['action']}\n\n{instructions['steps']}")
 
 
 def shorten_source_tools(source_tools_csv: str) -> str:
@@ -238,6 +326,11 @@ if st.sidebar.button("Load Demo Data", use_container_width=True):
 def view_incidents_dashboard() -> None:
     st.title("Incidents Dashboard")
 
+    if "writeback_results" not in st.session_state:
+        st.session_state.writeback_results = {}
+    if "last_resolved_incident" not in st.session_state:
+        st.session_state.last_resolved_incident = None
+
     stats = get_stat_counts()
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Tools Monitored", stats["tools"])
@@ -247,7 +340,14 @@ def view_incidents_dashboard() -> None:
 
     st.markdown("---")
 
-    status_filter = st.selectbox("Status filter", ["open", "resolved", "false_positive", "all"], index=0)
+    default_status = st.session_state.get("status_filter_default", "open")
+    status_filter = st.selectbox(
+        "Status filter",
+        ["open", "resolved", "false_positive", "all"],
+        index=["open", "resolved", "false_positive", "all"].index(default_status),
+    )
+    # Reset after reading so next page load defaults to "open" again
+    st.session_state.status_filter_default = status_filter
     if status_filter == "all":
         incidents = df_query(
             """
@@ -323,7 +423,8 @@ def view_incidents_dashboard() -> None:
     st.markdown("### Incident details")
     for row in display_rows:
         incident_id = row["_incident_id"]
-        label = f"{row['Severity']} | {row['Asset']} | {row['Alert Type']} | {row['Status']}"
+        status = row["Status"]
+        label = f"{row['Severity']} | {row['Asset']} | {row['Alert Type']} | {status}"
         with st.expander(label):
             linked_alerts = df_query(
                 """
@@ -338,34 +439,88 @@ def view_incidents_dashboard() -> None:
             st.dataframe(linked_alerts, use_container_width=True, hide_index=True)
 
             notes_row = df_query(
-                "SELECT analyst_notes FROM incidents WHERE incident_id = ?", (incident_id,)
+                "SELECT analyst_notes, resolved_at FROM incidents WHERE incident_id = ?", (incident_id,)
             )
             existing_notes = notes_row["analyst_notes"].iloc[0] if not notes_row.empty else ""
+            resolved_at = notes_row["resolved_at"].iloc[0] if not notes_row.empty else None
             notes = st.text_area(
                 "Analyst notes", value=existing_notes or "", key=f"notes_{incident_id}", max_chars=2000
             )
 
-            col_a, col_b, col_c = st.columns(3)
-            if col_a.button("Save notes", key=f"save_notes_{incident_id}"):
-                with db_cursor() as cur:
-                    cur.execute(
-                        "UPDATE incidents SET analyst_notes = ? WHERE incident_id = ?",
-                        (notes, incident_id),
-                    )
-                st.success("Notes saved.")
-                st.rerun()
+            if status == "open":
+                col_a, col_b, col_c = st.columns(3)
+                if col_a.button("Save notes", key=f"save_notes_{incident_id}"):
+                    with db_cursor() as cur:
+                        cur.execute(
+                            "UPDATE incidents SET analyst_notes = ? WHERE incident_id = ?",
+                            (notes, incident_id),
+                        )
+                    st.success("Notes saved.")
+                    st.rerun()
 
-            if col_b.button("Mark Resolved", key=f"resolve_{incident_id}"):
-                with db_cursor() as cur:
-                    resolve_incident(cur, incident_id, "resolved", "analyst", notes)
-                st.success("Incident and all linked alerts marked resolved.")
-                st.rerun()
+                if col_b.button("Mark Resolved", key=f"resolve_{incident_id}"):
+                    writeback_alerts = df_query(
+                        """
+                        SELECT alert_id, source_tool, asset_ip, asset_hostname, raw_payload
+                        FROM alerts WHERE incident_id = ?
+                        """,
+                        (incident_id,),
+                    ).to_dict("records")
+                    try:
+                        secrets_dict = dict(st.secrets)
+                    except Exception:
+                        secrets_dict = {}
+                    writeback_results = run_writeback(incident_id, writeback_alerts, secrets_dict, action="close")
 
-            if col_c.button("Mark False Positive", key=f"fp_{incident_id}"):
-                with db_cursor() as cur:
-                    resolve_incident(cur, incident_id, "false_positive", "analyst", notes)
-                st.success("Incident and all linked alerts marked false positive.")
-                st.rerun()
+                    st.session_state.writeback_results[incident_id] = writeback_results
+                    st.session_state.last_resolved_incident = incident_id
+                    st.session_state.status_filter_default = "all"
+
+                    with db_cursor() as cur:
+                        resolve_incident(cur, incident_id, "resolved", "analyst", notes)
+                    st.success("Incident and all linked alerts marked resolved.")
+                    st.rerun()
+
+                if col_c.button("Mark False Positive", key=f"fp_{incident_id}"):
+                    writeback_alerts = df_query(
+                        """
+                        SELECT alert_id, source_tool, asset_ip, asset_hostname, raw_payload
+                        FROM alerts WHERE incident_id = ?
+                        """,
+                        (incident_id,),
+                    ).to_dict("records")
+                    try:
+                        secrets_dict = dict(st.secrets)
+                    except Exception:
+                        secrets_dict = {}
+                    writeback_results = run_writeback(incident_id, writeback_alerts, secrets_dict, action="suppress")
+
+                    st.session_state.writeback_results[incident_id] = writeback_results
+                    st.session_state.last_resolved_incident = incident_id
+                    st.session_state.status_filter_default = "all"
+
+                    with db_cursor() as cur:
+                        resolve_incident(cur, incident_id, "false_positive", "analyst", notes)
+                    st.success("Incident and all linked alerts marked false positive.")
+                    st.rerun()
+            else:
+                st.success(
+                    f"✅ Incident {status.upper()} — "
+                    f"resolved at {resolved_at or 'unknown'}"
+                )
+                if st.button("Save notes", key=f"save_notes_{incident_id}"):
+                    with db_cursor() as cur:
+                        cur.execute(
+                            "UPDATE incidents SET analyst_notes = ? WHERE incident_id = ?",
+                            (notes, incident_id),
+                        )
+                    st.success("Notes saved.")
+                    st.rerun()
+
+            if incident_id in st.session_state.writeback_results:
+                render_writeback_results(
+                    st.session_state.writeback_results[incident_id], row.get("Source Tools", "")
+                )
 
 
 # ---------------------------------------------------------------------------
