@@ -45,6 +45,13 @@ and Wazuh (lateral movement) simultaneously*
 ### Ingest Audit Log
 ![Ingest Log](screenshots/07_ingest_log.png)
 
+### Resolution Workflow with Writeback
+![Writeback Resolution](screenshots/08_writeback_resolution.png)
+*Resolving an incident triggers automatic writeback to source tools (live
+when credentials configured, simulated mode shown here) plus a manual
+action checklist for tools requiring human intervention (Arctic Wolf
+email, Darktrace console acknowledgment etc.)*
+
 ## 2. Architecture
 
 ```
@@ -165,6 +172,35 @@ the alert is linked to that incident. Otherwise a new incident is created.
 Risk scores are computed per incident (critical=10, high=5, medium=2,
 low=1) and aggregated per asset, giving analysts a live risk leaderboard
 sorted by actual exposure rather than alert volume.
+
+## Bidirectional writeback
+
+When an incident is resolved, the aggregator attempts to close or
+acknowledge the alert in each source tool via their native APIs:
+
+| Tool | Writeback method | API |
+|---|---|---|
+| CrowdStrike | Close detection | PATCH /incidents/entities/incidents/v1 |
+| Darktrace | Acknowledge model breach | POST /acknowledge (HMAC-SHA1 signed) |
+| LogRhythm | Update case to Completed | PUT /lr-case-api/cases/{id} |
+| Tenable | Recast finding to Info | POST /api/v2/recast-risk-rules |
+| Wazuh | N/A — alerts are immutable log entries | — |
+| Suricata | N/A — passive sensor, eve.json is immutable | — |
+
+When source tool credentials are not configured in secrets.toml,
+writeback runs in **simulation mode** — showing exactly what API call
+would have been made without firing it. This allows full offline
+demonstration while remaining production-ready for live deployment.
+To enable live writeback, add credentials for each tool to
+`.streamlit/secrets.toml` (see `secrets.toml.example`).
+
+### Why Wazuh and Suricata have no writeback
+
+Wazuh stores alerts as immutable log entries in its indexer — there
+is no "close alert" API because the log record itself is the evidence.
+Resolution is tracked in the aggregator layer only. Suricata is a
+passive IDS sensor that writes to eve.json — it has no management
+plane or API surface at all.
 
 ## 8. Resume bullet
 
