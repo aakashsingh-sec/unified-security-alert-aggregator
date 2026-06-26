@@ -1,0 +1,11 @@
+.streamlit/secrets.toml
+*.db
+*.db-wal
+*.db-shm
+test.db-journal
+*.db-journal
+__pycache__/
+*.pyc
+.env
+suricata_offset.json
+screenshots/.gitkeep
